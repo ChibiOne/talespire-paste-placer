@@ -5,8 +5,11 @@
 // In a board, with the document on the clipboard, press the hotkey (default Ctrl+Shift+B): a wire box for every slab,
 // laid out as the paste will be, follows the mouse -- the whole paste centred under it, on the ground there and
 // snapped to whole tiles, the way a single pasted slab shows its box. Left-click pastes every slab moved by that many
-// tiles; right-click cancels (Escape is left alone: in TaleSpire it backs out to the menu). Heights are not moved:
-// the document's own y stands, so the boxes are drawn from the ground under the mouse up by each slab's own height.
+// tiles; right-click cancels (Escape is left alone: in TaleSpire it backs out to the menu). The paste rests on what is
+// under the mouse: its lowest point goes on the top of that (rounded to the quarter tile a paste snaps to), so a
+// dungeon or a house built at height 0 lands on a hillside of a landscape board rather than in it. On bare board that
+// is 0, so a board built in its own frame (an Azgaar map, a town) lands as built. A tree or a roof under the mouse
+// lifts it too: the boxes show where it will go.
 //
 // Each box comes from its entry's "box" (DungeonSlabForge's forge writes it: the whole tiles the slab covers), or
 // failing that a one-tile box at its position.
@@ -62,12 +65,13 @@ public class PastePlacer : BaseUnityPlugin
         if (!BoardSessionManager.InBoard) { End(); return; }
         if (Input.GetMouseButtonDown(1)) { End(); Say("Paste Placer: cancelled"); return; }
         if (!Aim(out var dx, out var dz)) { Hide(); return; }
+        float dy = Lift();
         Draw(dx, dz);
         if (Input.GetMouseButtonDown(0))
         {
             var docs = _doc;
             End();
-            StartCoroutine(Paste(docs, new float3(dx, 0f, dz)));
+            StartCoroutine(Paste(docs, new float3(dx, dy, dz)));
         }
     }
 
@@ -140,6 +144,9 @@ public class PastePlacer : BaseUnityPlugin
         return true;
     }
 
+    // how far up the paste goes: its lowest point onto the ground under the mouse, on the quarter-tile lattice
+    float Lift() => Mathf.Round((_ground - _y0) * 4f) / 4f;
+
     // a wire box per slab: its footprint moved under the mouse, its bottom on the ground there (the paste's lowest
     // point on it) and its own height above that, as one path round all twelve edges
     void Draw(float dx, float dz)
@@ -150,7 +157,8 @@ public class PastePlacer : BaseUnityPlugin
             if (i >= _boxes.Count) { line.enabled = false; continue; }
             var b = _boxes[i];
             float a = b.x0 + dx, c = b.x1 + dx, e = b.z0 + dz, f = b.z1 + dz;
-            float lo = _ground + (b.y0 - _y0) + LIFT, hi = _ground + (b.y1 - _y0);
+            float lift = Lift();
+            float lo = b.y0 + lift + LIFT, hi = b.y1 + lift;
             Vector3 P(float x, float y, float z) => new Vector3(x, y, z);
             var path = new[] {
                 P(a, lo, e), P(c, lo, e), P(c, lo, f), P(a, lo, f), P(a, lo, e),   // bottom
@@ -178,7 +186,7 @@ public class PastePlacer : BaseUnityPlugin
             }
             else Logger.LogWarning("couldn't read a slab code");
         }
-        Say($"Paste Placer: pasted {ok} of {doc.Count} slabs, moved {offset.x:0},{offset.z:0} tiles");
+        Say($"Paste Placer: pasted {ok} of {doc.Count} slabs, moved {offset.x:0},{offset.y:0.##},{offset.z:0} tiles");
         _pasting = false;
     }
 
