@@ -32,7 +32,7 @@ using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
 
-[BepInPlugin("chibione.talespire.pasteplacer", "Paste Placer", "0.2.0")]
+[BepInPlugin("chibione.talespire.pasteplacer", "Paste Placer", "0.2.1")]
 public class PastePlacer : BaseUnityPlugin
 {
     class Vec { public float x, y, z; }
@@ -54,6 +54,7 @@ public class PastePlacer : BaseUnityPlugin
     readonly List<LineRenderer> _lines = new List<LineRenderer>();
     Material _material;
     bool _pasting;
+    bool _broken;
     string _note;
     float _noteUntil;
     GUIStyle _style;
@@ -65,7 +66,26 @@ public class PastePlacer : BaseUnityPlugin
         Logger.LogInfo("Paste Placer loaded");
     }
 
+    // Every frame's work goes through here: whatever a TaleSpire update breaks in it -- including a game method that is
+    // gone, which fails as Tick is first run, before any try inside it -- stops Paste Placer once, with a note, instead
+    // of failing every frame.
     void Update()
+    {
+        if (_broken) return;
+        try
+        {
+            Tick();
+        }
+        catch (Exception e)
+        {
+            _broken = true;
+            try { End(); } catch (Exception) { /* the boxes stay hidden or gone */ }
+            Logger.LogError($"Paste Placer stopped (this TaleSpire version may have changed something it uses): {e}");
+            Say("Paste Placer stopped: this TaleSpire version changed something it uses (see the BepInEx log)", 10f);
+        }
+    }
+
+    void Tick()
     {
         if (_pasting) return;
         if (_doc == null)
@@ -124,7 +144,7 @@ public class PastePlacer : BaseUnityPlugin
             _lines.Add(line);
         }
         int minis = MiniCount(doc);
-        string with = minis == 0 ? "" : LocalClient.IsInGmMode ? $" and {minis} minis" : $" ({minis} minis need GM mode: they won't be placed)";
+        string with = minis == 0 ? "" : InGmMode() ? $" and {minis} minis" : $" ({minis} minis need GM mode: they won't be placed)";
         Say($"Paste Placer: {doc.Count} slabs{with}, {_x1 - _x0:0}×{_z1 - _z0:0} tiles. Left-click to paste, right-click to cancel", 8f);
     }
 
@@ -184,35 +204,88 @@ public class PastePlacer : BaseUnityPlugin
     }
 
     // MultiPasteSlabsPlugin's own paste: each code onto TaleSpire's clipboard, then pasted at its position
+    // Whatever stops a paste partway, Paste Placer is never left "pasting" (which would ignore every later Ctrl+Shift+B):
+    // the finally lets it go and says how far it got.
     IEnumerator Paste(List<Entry> doc, float3 offset)
     {
         _pasting = true;
         int ok = 0;
-        foreach (var d in doc)
+        bool finished = false;
+        try
         {
-            if ((int)BoardSessionManager.Board.PushStringToTsClipboard(d.code, out Copied _) == 0
-                && BoardSessionManager.Board.GetMostRecentCopied_LocalOnly() != null)
-            {
-                BoardSessionManager.Board.PasteCopied(new float3(d.position.x, d.position.y, d.position.z) + offset, 0, 0uL);
-                ok++;
-                yield return new WaitForSeconds(PASTE_DELAY);
-            }
-            else Logger.LogWarning("couldn't read a slab code");
-        }
-        string slabs = $"pasted {ok} of {doc.Count} slabs";
-        if (MiniCount(doc) > 0 && LocalClient.IsInGmMode)
-        {
-            Say($"Paste Placer: {slabs}; placing minis...", 30f);
-            int placed = 0, failed = 0;
             foreach (var d in doc)
             {
-                if (d.minis?.creatures == null) continue;
-                yield return PlaceMinis(d.minis, offset, (p, f) => { placed += p; failed += f; });
+                if (PasteOne(d, offset))
+                {
+                    ok++;
+                    yield return new WaitForSeconds(PASTE_DELAY);
+                }
             }
-            slabs += $", {placed} minis" + (failed > 0 ? $" ({failed} failed: see the BepInEx log)" : "");
+            string slabs = $"pasted {ok} of {doc.Count} slabs";
+            if (MiniCount(doc) > 0 && InGmMode())
+            {
+                Say($"Paste Placer: {slabs}; placing minis...", 30f);
+                int placed = 0, failed = 0;
+                foreach (var d in doc)
+                {
+                    if (d.minis?.creatures == null) continue;
+                    // stepped here rather than as a nested coroutine: Unity ends a parent coroutine without its finally
+                    // when a nested one throws, which would leave Paste Placer "pasting" for good
+                    var minisStep = PlaceMinis(d.minis, offset, (p, f) => { placed += p; failed += f; });
+                    while (true)
+                    {
+                        bool more;
+                        try
+                        {
+                            more = minisStep.MoveNext();
+                        }
+                        catch (Exception e)
+                        {
+                            Logger.LogError($"placing minis stopped: {e}");
+                            failed += d.minis.creatures.Count;
+                            break;
+                        }
+                        if (!more) break;
+                        yield return minisStep.Current;
+                    }
+                }
+                slabs += $", {placed} minis" + (failed > 0 ? $" ({failed} failed: see the BepInEx log)" : "");
+            }
+            Say($"Paste Placer: {slabs}, moved {offset.x:0},{offset.y:0.##},{offset.z:0} tiles");
+            finished = true;
         }
-        Say($"Paste Placer: {slabs}, moved {offset.x:0},{offset.y:0.##},{offset.z:0} tiles");
-        _pasting = false;
+        finally
+        {
+            _pasting = false;
+            if (!finished) Say($"Paste Placer: the paste stopped after {ok} of {doc.Count} slabs (see the BepInEx log)", 10f);
+        }
+    }
+
+    // one slab onto TaleSpire's clipboard and pasted at its place: false (and logged) if it couldn't be
+    bool PasteOne(Entry d, float3 offset)
+    {
+        try
+        {
+            if ((int)BoardSessionManager.Board.PushStringToTsClipboard(d.code, out Copied _) != 0
+                || BoardSessionManager.Board.GetMostRecentCopied_LocalOnly() == null)
+            {
+                Logger.LogWarning("couldn't read a slab code");
+                return false;
+            }
+            BoardSessionManager.Board.PasteCopied(new float3(d.position.x, d.position.y, d.position.z) + offset, 0, 0uL);
+            return true;
+        }
+        catch (Exception e)
+        {
+            Logger.LogError($"couldn't paste a slab: {e.Message}");
+            return false;
+        }
+    }
+
+    bool InGmMode()
+    {
+        try { return LocalClient.IsInGmMode; }
+        catch (Exception) { return false; }
     }
 
     static int MiniCount(List<Entry> doc)
@@ -228,7 +301,7 @@ public class PastePlacer : BaseUnityPlugin
         var data = new Dictionary<string, CreatureDataV4>();
         foreach (var kv in minis.blueprints ?? new Dictionary<string, string>())
         {
-            if (TryDecode(kv.Value, out var d)) data[kv.Key] = d;
+            if (TryDecodeSafe(kv.Value, out var d)) data[kv.Key] = d;
             else Logger.LogError("Bad blueprint " + kv.Key);
         }
         int ok = 0, failed = 0;
@@ -241,18 +314,44 @@ public class PastePlacer : BaseUnityPlugin
             d.Rotation = bam3.FromEulerDegrees(new float3(0f, c.rot, 0f));
             var pos = new float3(c.x, c.y, c.z) + offset;
             var rot = quaternion.EulerXYZ(0f, math.radians(c.rot), 0f);
-            var r = CreatureManager.CreateAndAddNewCreatureResult.MorphDataNotReady;
+            string result = "not ready";
+            bool placed = false;
             for (int tries = 0; tries < 300; tries++)                // the model may still be loading the first time
             {
-                r = CreatureManager.TryCreateAndAddNewCreature(d, pos, rot, false, c.hidden, !string.IsNullOrEmpty(c.name));
-                if (r != CreatureManager.CreateAndAddNewCreatureResult.MorphDataNotReady) break;
+                placed = TryCreate(d, pos, rot, c, out bool notReady, out result);
+                if (!notReady) break;
                 yield return null;
             }
-            if (r == CreatureManager.CreateAndAddNewCreatureResult.Success) ok++;
-            else { failed++; Logger.LogWarning($"{c.name ?? c.bp} at {pos}: {r}"); }
+            if (placed) ok++;
+            else { failed++; Logger.LogWarning($"{c.name ?? c.bp} at {pos}: {result}"); }
             if (ok % 5 == 0) yield return null;                       // spread the work over frames
         }
         done(ok, failed);
+    }
+
+    // one mini placed: true if it was; notReady while its model is still loading (try again next frame); an error counts
+    // as a failed mini, never as a stopped paste
+    bool TryCreate(CreatureDataV4 d, float3 pos, quaternion rot, Mini c, out bool notReady, out string result)
+    {
+        notReady = false;
+        try
+        {
+            var r = CreatureManager.TryCreateAndAddNewCreature(d, pos, rot, false, c.hidden, !string.IsNullOrEmpty(c.name));
+            notReady = r == CreatureManager.CreateAndAddNewCreatureResult.MorphDataNotReady;
+            result = r.ToString();
+            return r == CreatureManager.CreateAndAddNewCreatureResult.Success;
+        }
+        catch (Exception e)
+        {
+            result = e.Message;
+            return false;
+        }
+    }
+
+    static bool TryDecodeSafe(string url, out CreatureDataV4 data)
+    {
+        try { return TryDecode(url, out data); }
+        catch (Exception) { data = default; return false; }
     }
 
     // TaleSpire's creature-blueprint string (versions 2 and 3), as CreatureManager.TryProcessCreatureBlueprintString

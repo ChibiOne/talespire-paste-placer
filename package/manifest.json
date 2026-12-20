@@ -1,6 +1,6 @@
 {
     "name": "PastePlacer",
-    "version_number": "0.2.0",
+    "version_number": "0.2.1",
     "website_url": "https://github.com/ChibiOne/talespire-paste-placer",
     "description": "Place a whole multi-slab build with the mouse: a wire box per slab follows the cursor, the paste rests on the ground, minis in the document come with it.",
     "dependencies": [
